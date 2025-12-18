@@ -1,0 +1,18 @@
+{
+  "invoice_id": "INV-1001",
+  "vendor_name": "Acme Supplies",
+  "vendor_tax_id": "GSTIN123456",
+  "invoice_date": "2024-11-01",
+  "due_date": "2024-11-30",
+  "amount": 12000,
+  "currency": "INR",
+  "line_items": [
+    {
+      "desc": "Office Chairs",
+      "qty": 10,
+      "unit_price": 1200,
+      "total": 12000
+    }
+  ],
+  "attachments": ["invoice.pdf"]
+}

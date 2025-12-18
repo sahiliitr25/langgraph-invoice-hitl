@@ -1,0 +1,303 @@
+{
+  "version": "1.0",
+  "workflow_name": "InvoiceProcessing_v1",
+  "description": "LangGraph-based invoice processing workflow with deterministic and non-deterministic stages, MCP orchestration, Bigtool-based tool selection, and Human-in-the-Loop (HITL) checkpointing with resume.",
+
+  "config": {
+    "match_threshold": 0.9,
+    "two_way_tolerance_pct": 5,
+    "human_review_queue": "human_review_queue",
+    "checkpoint_table": "checkpoints",
+    "default_db": "sqlite:///./demo.db"
+  },
+
+  "inputs": {
+    "invoice_payload": {
+      "invoice_id": "string",
+      "vendor_name": "string",
+      "vendor_tax_id": "string",
+      "invoice_date": "string",
+      "due_date": "string",
+      "amount": "number",
+      "currency": "string",
+      "line_items": [
+        {
+          "desc": "string",
+          "qty": "number",
+          "unit_price": "number",
+          "total": "number"
+        }
+      ],
+      "attachments": ["string"]
+    }
+  },
+
+  "ability_mcp_mapping": {
+    "validate_invoice_schema": "COMMON",
+    "normalize_vendor": "COMMON",
+    "compute_flags": "COMMON",
+    "two_way_match_engine": "COMMON",
+    "build_accounting_entries": "COMMON",
+
+    "ocr_extract": "ATLAS",
+    "vendor_enrichment": "ATLAS",
+    "fetch_po": "ATLAS",
+    "fetch_grn": "ATLAS",
+    "fetch_invoice_history": "ATLAS",
+    "post_to_erp": "ATLAS",
+    "schedule_payment": "ATLAS",
+    "send_notification": "ATLAS"
+  },
+
+  "bigtool_config": {
+    "ocr": {
+      "pool": ["tesseract", "aws_textract"],
+      "selection_policy": "attachments_count_based"
+    },
+    "enrichment": {
+      "pool": ["vendor_db", "clearbit"],
+      "selection_policy": "vendor_risk_based"
+    },
+    "erp_connector": {
+      "pool": ["mock_erp", "sap_sandbox", "netsuite"],
+      "selection_policy": "environment_based"
+    },
+    "db": {
+      "pool": ["sqlite", "postgres"],
+      "selection_policy": "deployment_based"
+    },
+    "email": {
+      "pool": ["sendgrid", "ses"],
+      "selection_policy": "availability_based"
+    }
+  },
+
+  "hitl": {
+    "checkpoint_stage": "CHECKPOINT_HITL",
+    "pause_condition": "match_result == 'FAILED'",
+    "resume_stage": "HITL_DECISION",
+    "accept_path": "RECONCILE",
+    "reject_terminal_status": "REQUIRES_MANUAL_HANDLING"
+  },
+
+  "stages": [
+    {
+      "id": "INTAKE",
+      "mode": "deterministic",
+      "agent": "IngestNode",
+      "instructions": "Accept invoice payload, validate schema, persist raw invoice payload and attachment metadata.",
+      "tools": [
+        {
+          "name": "BigtoolPicker",
+          "capability": "db",
+          "action": "select",
+          "pool_hint": ["sqlite", "postgres"]
+        }
+      ],
+      "output_schema": {
+        "raw_id": "string",
+        "ingest_ts": "string",
+        "validated": "boolean"
+      }
+    },
+
+    {
+      "id": "UNDERSTAND",
+      "mode": "deterministic",
+      "agent": "OcrNlpNode",
+      "instructions": "Run OCR on invoice attachments and parse line items, currency, and dates.",
+      "tools": [
+        {
+          "name": "BigtoolPicker",
+          "capability": "ocr",
+          "action": "select",
+          "pool_hint": ["tesseract", "aws_textract"]
+        }
+      ],
+      "output_schema": {
+        "parsed_invoice": {
+          "invoice_text": "string",
+          "parsed_line_items": "array",
+          "detected_pos": "array",
+          "currency": "string",
+          "parsed_dates": {
+            "invoice_date": "string",
+            "due_date": "string"
+          }
+        }
+      }
+    },
+
+    {
+      "id": "PREPARE",
+      "mode": "deterministic",
+      "agent": "NormalizeEnrichNode",
+      "instructions": "Normalize vendor name, enrich vendor profile, and compute validation and risk flags.",
+      "tools": [
+        {
+          "name": "BigtoolPicker",
+          "capability": "enrichment",
+          "action": "select",
+          "pool_hint": ["vendor_db", "clearbit"]
+        }
+      ],
+      "output_schema": {
+        "vendor_profile": {
+          "normalized_name": "string",
+          "tax_id": "string",
+          "enrichment_meta": "object"
+        },
+        "normalized_invoice": {
+          "amount": "number",
+          "currency": "string",
+          "line_items": "array"
+        },
+        "flags": {
+          "missing_info": "array",
+          "risk_score": "number"
+        }
+      }
+    },
+
+    {
+      "id": "RETRIEVE",
+      "mode": "deterministic",
+      "agent": "ErpFetchNode",
+      "instructions": "Fetch purchase orders, goods received notes, and historical invoices from ERP systems.",
+      "tools": [
+        {
+          "name": "BigtoolPicker",
+          "capability": "erp_connector",
+          "action": "select",
+          "pool_hint": ["mock_erp", "sap_sandbox", "netsuite"]
+        }
+      ],
+      "output_schema": {
+        "matched_pos": "array",
+        "matched_grns": "array",
+        "history": "array"
+      }
+    },
+
+    {
+      "id": "MATCH_TWO_WAY",
+      "mode": "deterministic",
+      "agent": "TwoWayMatcherNode",
+      "instructions": "Perform 2-way matching between invoice and PO and compute match score with tolerance analysis.",
+      "tools": [],
+      "output_schema": {
+        "match_score": "number",
+        "match_result": "string",
+        "tolerance_pct": "number",
+        "match_evidence": "object"
+      }
+    },
+
+    {
+      "id": "CHECKPOINT_HITL",
+      "mode": "deterministic",
+      "agent": "CheckpointNode",
+      "trigger_condition": "match_result == 'FAILED'",
+      "instructions": "Persist full workflow state as a checkpoint, enqueue for human review, and pause execution.",
+      "tools": [
+        {
+          "name": "BigtoolPicker",
+          "capability": "db",
+          "action": "select",
+          "pool_hint": ["sqlite", "postgres"]
+        }
+      ],
+      "output_schema": {
+        "checkpoint_id": "string",
+        "paused_reason": "string"
+      }
+    },
+
+    {
+      "id": "HITL_DECISION",
+      "mode": "non-deterministic",
+      "agent": "HumanReviewNode",
+      "instructions": "Await human decision to accept or reject invoice and resume workflow accordingly.",
+      "tools": [],
+      "output_schema": {
+        "human_decision": "string",
+        "reviewer_id": "string"
+      }
+    },
+
+    {
+      "id": "RECONCILE",
+      "mode": "deterministic",
+      "agent": "ReconciliationNode",
+      "instructions": "Build accounting entries and reconciliation report.",
+      "tools": [],
+      "output_schema": {
+        "accounting_entries": "array",
+        "reconciliation_report": "object"
+      }
+    },
+
+    {
+      "id": "APPROVE",
+      "mode": "deterministic",
+      "agent": "ApprovalNode",
+      "instructions": "Apply invoice approval policy based on amount thresholds.",
+      "tools": [],
+      "output_schema": {
+        "approval_status": "string",
+        "approver_id": "string"
+      }
+    },
+
+    {
+      "id": "POSTING",
+      "mode": "deterministic",
+      "agent": "PostingNode",
+      "instructions": "Post invoice to ERP and schedule payment.",
+      "tools": [
+        {
+          "name": "BigtoolPicker",
+          "capability": "erp_connector",
+          "action": "select",
+          "pool_hint": ["mock_erp", "sap_sandbox"]
+        }
+      ],
+      "output_schema": {
+        "posted": "boolean",
+        "erp_txn_id": "string",
+        "scheduled_payment_id": "string"
+      }
+    },
+
+    {
+      "id": "NOTIFY",
+      "mode": "deterministic",
+      "agent": "NotifyNode",
+      "instructions": "Notify vendor and internal finance team of invoice status.",
+      "tools": [
+        {
+          "name": "BigtoolPicker",
+          "capability": "email",
+          "action": "select",
+          "pool_hint": ["sendgrid", "ses"]
+        }
+      ],
+      "output_schema": {
+        "notify_status": "object"
+      }
+    },
+
+    {
+      "id": "COMPLETE",
+      "mode": "deterministic",
+      "agent": "CompleteNode",
+      "instructions": "Produce final payload, persist audit log, and mark workflow as completed.",
+      "tools": [],
+      "output_schema": {
+        "final_payload": "object",
+        "audit_log": "array",
+        "status": "string"
+      }
+    }
+  ]
+}

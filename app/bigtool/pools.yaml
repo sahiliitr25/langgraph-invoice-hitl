@@ -1,0 +1,5 @@
+ocr: [tesseract, aws_textract]
+enrichment: [vendor_db]
+erp_connector: [mock_erp]
+db: [sqlite]
+email: [sendgrid]
